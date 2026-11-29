@@ -355,9 +355,10 @@ aws ce get-cost-and-usage \
 
 Huomioitavaa:
 
-- **Budjetti `Kuukausibudjetti` (10 $/kk) on koko tilin budjetti** — se ei kerro,
+- **Budjetti `Kuukausibudjetti` (15 $/kk) on koko tilin budjetti** — se ei kerro,
   mikä projekti kuluttaa. Tagi-rajattu budjetti (`project=tampere360`) antaisi
-  oikean kuvan.
+  oikean kuvan. Ilmoitukset menevät sähköpostiin ja SNS-topiciin
+  `tampere360-prod-alarms`.
 - Jos liikenne on selvästi väärinkäyttöä eikä laannu, pysyvämmät torjuntakeinot
   ovat: **WAF rate-based rule** CloudFrontin eteen (vaatii
   `cdk bootstrap aws://<tili>/us-east-1` + ~5 $/kk) tai **CloudFront-välimuisti
