@@ -35,6 +35,15 @@ import {
 
 export interface MonitoringStackProps extends cdk.StackProps {
   appContext: AppContext;
+  /**
+   * Luodaanko CloudWatch-hälytykset. `false` = vain dashboard.
+   *
+   * Devissä ei ole hälytysten tilaajaa, joten hälytykset olivat pelkkä
+   * kustannus (0,10 $/kpl/kk) ja AWS-konsolin varoitus "sends a message to an
+   * SNS topic with no endpoints". Oletus tulee `ALARMS_ENABLED`-taulukosta
+   * (config.ts), ohitettavissa `-c alarmsEnabled=true|false`.
+   */
+  alarmsEnabled: boolean;
   /** Kaikki DLQ:t nimettynä (hälytys: >= 1 viesti). */
   dlqs: { name: string; queue: sqs.IQueue }[];
   /** Ingestion-jono (vanhimman viestin iän hälytys). */
@@ -49,14 +58,12 @@ export class MonitoringStack extends cdk.Stack {
   constructor(scope: Construct, id: string, props: MonitoringStackProps) {
     super(scope, id, props);
 
-    const { appContext, dlqs, ingestionQueue, lambdas, httpApi } = props;
+    const { appContext, alarmsEnabled, dlqs, ingestionQueue, lambdas, httpApi } = props;
 
     const alarmTopic = new sns.Topic(this, 'AlarmTopic', {
       topicName: resourceName(appContext.envName, 'alarms'),
       displayName: 'Tampere360 hälytykset',
     });
-    const alarmAction = new cloudwatchActions.SnsAction(alarmTopic);
-
     // AWS Budgets -ilmoitukset samaan topiciin (ks. docs/architecture/prod-deploy.md
     // §8: budjetin notifikaatiot lisätään AWS CLI:llä, koska budjetti on
     // olemassa jo valmiiksi eikä sitä luoda CDK:lla).
@@ -74,93 +81,106 @@ export class MonitoringStack extends cdk.Stack {
     );
 
     // --- Hälytykset -----------------------------------------------------------
+    //
+    // Hälytykset luodaan vain kun `alarmsEnabled` (oletus: prod, ks. config.ts
+    // ALARMS_ENABLED). SNS-topic luodaan silti aina: tilaajan lisääminen on
+    // dokumentoitu toimenpide, ja AWS Budgets käyttää samaa topicia.
 
-    // DLQ:ssa >= 1 viesti (§13) — jokaiselle DLQ:lle oma hälytys.
-    for (const { name, queue } of dlqs) {
-      const alarm = new cloudwatch.Alarm(this, `DlqAlarm-${name}`, {
-        alarmName: resourceName(appContext.envName, `dlq-${name}`),
-        alarmDescription: `DLQ ${name}: vähintään yksi viesti odottaa käsittelyä`,
-        metric: queue.metricApproximateNumberOfMessagesVisible({ period: cdk.Duration.minutes(1) }),
-        threshold: 1,
+    if (alarmsEnabled) {
+      const alarmAction = new cloudwatchActions.SnsAction(alarmTopic);
+
+      // DLQ:ssa >= 1 viesti (§13) — jokaiselle DLQ:lle oma hälytys.
+      for (const { name, queue } of dlqs) {
+        const alarm = new cloudwatch.Alarm(this, `DlqAlarm-${name}`, {
+          alarmName: resourceName(appContext.envName, `dlq-${name}`),
+          alarmDescription: `DLQ ${name}: vähintään yksi viesti odottaa käsittelyä`,
+          metric: queue.metricApproximateNumberOfMessagesVisible({
+            period: cdk.Duration.minutes(1),
+          }),
+          threshold: 1,
+          evaluationPeriods: 1,
+          comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+          treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+        });
+        alarm.addAlarmAction(alarmAction);
+      }
+
+      // Normalisointijonon vanhin viesti > 5 min (§13).
+      const oldestMessageAlarm = new cloudwatch.Alarm(this, 'IngestionAgeAlarm', {
+        alarmName: resourceName(appContext.envName, 'ingestion-age'),
+        alarmDescription: 'Normalisointijonon vanhin viesti yli 5 minuuttia',
+        metric: ingestionQueue.metricApproximateAgeOfOldestMessage({
+          period: cdk.Duration.minutes(1),
+          statistic: 'Maximum',
+        }),
+        threshold: 300,
+        evaluationPeriods: 5,
+        comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+        treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+      });
+      oldestMessageAlarm.addAlarmAction(alarmAction);
+
+      // Lambda-virheet >= 5 / 5 min (§13: "Tampere Traffic API epäonnistui 5 kertaa").
+      for (const { name, fn } of lambdas) {
+        const alarm = new cloudwatch.Alarm(this, `LambdaErrorsAlarm-${name}`, {
+          alarmName: resourceName(appContext.envName, `errors-${name}`),
+          alarmDescription: `Lambda ${name}: vähintään 5 virhettä 5 minuutissa`,
+          metric: fn.metricErrors({ period: cdk.Duration.minutes(5), statistic: 'Sum' }),
+          threshold: 5,
+          evaluationPeriods: 1,
+          comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+          treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+        });
+        alarm.addAlarmAction(alarmAction);
+      }
+
+      // --- Kustannussuojat ---------------------------------------------------
+      // Julkinen API ilman avainta: nämä hälytykset kertovat väärinkäytöstä
+      // (tai väärin mitoitetusta throttlesta) ennen kuin lasku kasvaa.
+
+      // API-pyyntöpiikki: normaali liikenne on satoja pyyntöjä / 5 min.
+      const apiSpikeAlarm = new cloudwatch.Alarm(this, 'ApiRequestSpikeAlarm', {
+        alarmName: resourceName(appContext.envName, 'api-request-spike'),
+        alarmDescription: `API-pyyntöjä >= ${API_REQUEST_SPIKE_PER_5MIN} / 5 min (≈3,3 req/s) — mahdollinen väärinkäyttö tai skannaus`,
+        metric: httpApi.metricCount({ period: cdk.Duration.minutes(5), statistic: 'Sum' }),
+        threshold: API_REQUEST_SPIKE_PER_5MIN,
         evaluationPeriods: 1,
         comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
         treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
       });
-      alarm.addAlarmAction(alarmAction);
-    }
+      apiSpikeAlarm.addAlarmAction(alarmAction);
 
-    // Normalisointijonon vanhin viesti > 5 min (§13).
-    const oldestMessageAlarm = new cloudwatch.Alarm(this, 'IngestionAgeAlarm', {
-      alarmName: resourceName(appContext.envName, 'ingestion-age'),
-      alarmDescription: 'Normalisointijonon vanhin viesti yli 5 minuuttia',
-      metric: ingestionQueue.metricApproximateAgeOfOldestMessage({
-        period: cdk.Duration.minutes(1),
-        statistic: 'Maximum',
-      }),
-      threshold: 300,
-      evaluationPeriods: 5,
-      comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
-      treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
-    });
-    oldestMessageAlarm.addAlarmAction(alarmAction);
-
-    // Lambda-virheet >= 5 / 5 min (§13: "Tampere Traffic API epäonnistui 5 kertaa").
-    for (const { name, fn } of lambdas) {
-      const alarm = new cloudwatch.Alarm(this, `LambdaErrorsAlarm-${name}`, {
-        alarmName: resourceName(appContext.envName, `errors-${name}`),
-        alarmDescription: `Lambda ${name}: vähintään 5 virhettä 5 minuutissa`,
-        metric: fn.metricErrors({ period: cdk.Duration.minutes(5), statistic: 'Sum' }),
-        threshold: 5,
+      // API 4xx: sisältää 429-vastaukset eli sen, että throttlausraja on tullut
+      // vastaan (§14: "10 req/s + burst 20").
+      const apiClientErrorAlarm = new cloudwatch.Alarm(this, 'ApiClientErrorsAlarm', {
+        alarmName: resourceName(appContext.envName, 'api-client-errors'),
+        alarmDescription: `API 4xx (sis. 429-throttlaukset) >= ${API_CLIENT_ERRORS_PER_5MIN} / 5 min`,
+        metric: httpApi.metricClientError({ period: cdk.Duration.minutes(5), statistic: 'Sum' }),
+        threshold: API_CLIENT_ERRORS_PER_5MIN,
         evaluationPeriods: 1,
         comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
         treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
       });
-      alarm.addAlarmAction(alarmAction);
-    }
+      apiClientErrorAlarm.addAlarmAction(alarmAction);
 
-    // --- Kustannussuojat ---------------------------------------------------
-    // Julkinen API ilman avainta: nämä hälytykset kertovat väärinkäytöstä
-    // (tai väärin mitoitetusta throttlesta) ennen kuin lasku kasvaa.
-
-    // API-pyyntöpiikki: normaali liikenne on satoja pyyntöjä / 5 min.
-    const apiSpikeAlarm = new cloudwatch.Alarm(this, 'ApiRequestSpikeAlarm', {
-      alarmName: resourceName(appContext.envName, 'api-request-spike'),
-      alarmDescription: `API-pyyntöjä >= ${API_REQUEST_SPIKE_PER_5MIN} / 5 min (≈3,3 req/s) — mahdollinen väärinkäyttö tai skannaus`,
-      metric: httpApi.metricCount({ period: cdk.Duration.minutes(5), statistic: 'Sum' }),
-      threshold: API_REQUEST_SPIKE_PER_5MIN,
-      evaluationPeriods: 1,
-      comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
-      treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
-    });
-    apiSpikeAlarm.addAlarmAction(alarmAction);
-
-    // API 4xx: sisältää 429-vastaukset eli sen, että throttlausraja on tullut
-    // vastaan (§14: "10 req/s + burst 20").
-    const apiClientErrorAlarm = new cloudwatch.Alarm(this, 'ApiClientErrorsAlarm', {
-      alarmName: resourceName(appContext.envName, 'api-client-errors'),
-      alarmDescription: `API 4xx (sis. 429-throttlaukset) >= ${API_CLIENT_ERRORS_PER_5MIN} / 5 min`,
-      metric: httpApi.metricClientError({ period: cdk.Duration.minutes(5), statistic: 'Sum' }),
-      threshold: API_CLIENT_ERRORS_PER_5MIN,
-      evaluationPeriods: 1,
-      comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
-      treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
-    });
-    apiClientErrorAlarm.addAlarmAction(alarmAction);
-
-    // Query-Lambdan throttlaukset: varattu concurrency (QUERY_RESERVED_CONCURRENCY)
-    // tai kutsuraja tuli vastaan → kustannusten kasvu on katkaistu.
-    const apiLambda = lambdas.find((entry) => entry.name === 'api');
-    if (apiLambda) {
-      const lambdaThrottleAlarm = new cloudwatch.Alarm(this, 'ApiThrottleAlarm', {
-        alarmName: resourceName(appContext.envName, 'api-throttles'),
-        alarmDescription: `Query-Lambda throttlattu (varattu concurrency ${QUERY_RESERVED_CONCURRENCY} täynnä)`,
-        metric: apiLambda.fn.metricThrottles({ period: cdk.Duration.minutes(5), statistic: 'Sum' }),
-        threshold: 1,
-        evaluationPeriods: 1,
-        comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
-        treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
-      });
-      lambdaThrottleAlarm.addAlarmAction(alarmAction);
+      // Query-Lambdan throttlaukset: varattu concurrency (QUERY_RESERVED_CONCURRENCY)
+      // tai kutsuraja tuli vastaan → kustannusten kasvu on katkaistu.
+      const apiLambda = lambdas.find((entry) => entry.name === 'api');
+      if (apiLambda) {
+        const lambdaThrottleAlarm = new cloudwatch.Alarm(this, 'ApiThrottleAlarm', {
+          alarmName: resourceName(appContext.envName, 'api-throttles'),
+          alarmDescription: `Query-Lambda throttlattu (varattu concurrency ${QUERY_RESERVED_CONCURRENCY} täynnä)`,
+          metric: apiLambda.fn.metricThrottles({
+            period: cdk.Duration.minutes(5),
+            statistic: 'Sum',
+          }),
+          threshold: 1,
+          evaluationPeriods: 1,
+          comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+          treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+        });
+        lambdaThrottleAlarm.addAlarmAction(alarmAction);
+      }
     }
 
     // --- Dashboard --------------------------------------------------------------
@@ -220,5 +240,9 @@ export class MonitoringStack extends cdk.Stack {
     );
 
     new cdk.CfnOutput(this, 'AlarmTopicArn', { value: alarmTopic.topicArn });
+    new cdk.CfnOutput(this, 'AlarmsEnabled', {
+      value: String(alarmsEnabled),
+      description: 'Luodaanko CloudWatch-hälytykset (ALARMS_ENABLED / -c alarmsEnabled)',
+    });
   }
 }

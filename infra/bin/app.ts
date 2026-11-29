@@ -24,7 +24,7 @@
 import * as cdk from 'aws-cdk-lib';
 
 import type { AppContext, EnvName } from '../lib/config';
-import { ENVIRONMENT_DOMAINS } from '../lib/config';
+import { ALARMS_ENABLED, ENVIRONMENT_DOMAINS, monitoredAdapterNames } from '../lib/config';
 import { ApiStack } from '../lib/api-stack';
 import { DataStack } from '../lib/data-stack';
 import { EventingStack } from '../lib/eventing-stack';
@@ -74,6 +74,13 @@ const wafEnabled = contextFlag('wafEnabled', false);
 // käyttävät CloudFrontin oletusdomainia; prod käyttää omaa domainia.
 // `-c domainEnabled=false` pakottaa oletusdomainin myös prodissa.
 const domain = contextFlag('domainEnabled', true) ? ENVIRONMENT_DOMAINS[envName] : undefined;
+
+// Hälytykset vain ympäristöissä, joissa joku voi reagoida niihin (oletus:
+// prod, ks. config.ts ALARMS_ENABLED). Devissä topicilla ei ollut tilaajaa ja
+// hälytykset olivat ~koko CloudWatch-lasku (29.11.2026).
+const alarmsEnabled = contextFlag('alarmsEnabled', ALARMS_ENABLED[envName]);
+// Disabloitu lähde ei aja lainkaan → sen DLQ- ja virhehälytys ei voi laueta.
+const monitoredAdapters = new Set(monitoredAdapterNames());
 
 const appContext: AppContext = {
   envName,
@@ -155,15 +162,20 @@ new FrontendStack(app, `${prefix}-frontend`, {
 new MonitoringStack(app, `${prefix}-monitoring`, {
   appContext,
   env,
+  alarmsEnabled,
   dlqs: [
-    ...ingestion.schedulerDlqs,
+    ...ingestion.schedulerDlqs
+      .filter((dlq) => monitoredAdapters.has(dlq.name))
+      .map(({ name, queue }) => ({ name, queue })),
     { name: 'ingestion', queue: ingestion.ingestionDlq },
     { name: 'normalization', queue: ingestion.normalizationDlq },
     { name: 'domain-event-delivery', queue: processing.domainEventDeliveryDlq },
   ],
   ingestionQueue: ingestion.ingestionQueue,
   lambdas: [
-    ...ingestion.adapterFunctions,
+    ...ingestion.adapterFunctions
+      .filter((adapter) => monitoredAdapters.has(adapter.name))
+      .map(({ name, fn }) => ({ name, fn })),
     { name: 'normalize', fn: ingestion.normalizeFunction },
     { name: 'situation-processor', fn: processing.situationProcessorFunction },
     { name: 'situation-expiry', fn: processing.expiryFunction },

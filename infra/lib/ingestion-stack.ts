@@ -62,10 +62,14 @@ export class IngestionStack extends cdk.Stack {
   public readonly ingestionDlq: sqs.Queue;
   /** Normalization DLQ (§12.3). */
   public readonly normalizationDlq: sqs.Queue;
-  /** Lähdekohtaiset Scheduler DLQ:t (§12.1) valvontaa varten. */
-  public readonly schedulerDlqs: { name: string; queue: sqs.Queue }[] = [];
-  /** Kaikki adapteri-Lambdat valvontaa varten. */
-  public readonly adapterFunctions: { name: string; fn: lambda.IFunction }[] = [];
+  /**
+   * Lähdekohtaiset Scheduler DLQ:t (§12.1) valvontaa varten.
+   * `enabled` kertoo, ajetaanko lähdettä lainkaan: disabloidulle lähteelle ei
+   * luoda hälytyksiä (ks. `monitoredAdapterNames` config.ts:ssä).
+   */
+  public readonly schedulerDlqs: { name: string; queue: sqs.Queue; enabled: boolean }[] = [];
+  /** Kaikki adapteri-Lambdat valvontaa varten (`enabled` = ajastus päällä). */
+  public readonly adapterFunctions: { name: string; fn: lambda.IFunction; enabled: boolean }[] = [];
   /** Normalisointi-Lambda valvontaa varten. */
   public normalizeFunction!: lambdaNodejs.NodejsFunction;
 
@@ -245,7 +249,11 @@ export class IngestionStack extends cdk.Stack {
       encryption: sqs.QueueEncryption.SQS_MANAGED,
       enforceSSL: true,
     });
-    this.schedulerDlqs.push({ name: `ingest-${source.id}`, queue: schedulerDlq });
+    this.schedulerDlqs.push({
+      name: `ingest-${source.id}`,
+      queue: schedulerDlq,
+      enabled: source.enabled,
+    });
 
     // Ajastus: rate §9-taulukosta, DLQ + rajattu retry (§11).
     const schedule = new scheduler.Schedule(this, `${name}Schedule`, {
@@ -264,7 +272,7 @@ export class IngestionStack extends cdk.Stack {
       }),
     });
 
-    this.adapterFunctions.push({ name: `ingest-${source.id}`, fn });
+    this.adapterFunctions.push({ name: `ingest-${source.id}`, fn, enabled: source.enabled });
 
     return { fn, schedulerDlq, schedule };
   }

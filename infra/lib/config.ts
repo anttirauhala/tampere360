@@ -382,6 +382,40 @@ export const API_REQUEST_SPIKE_PER_5MIN = 1000; // ≈3,3 req/s jatkuvaa
 export const API_CLIENT_ERRORS_PER_5MIN = 100; // 429-throttlaukset + virhepyynnöt
 
 /**
+ * Hälytykset luodaan vain siellä, missä joku voi reagoida niihin.
+ *
+ * Tausta (29.11.2026): devin 30 hälytystä olivat käytännössä koko
+ * CloudWatch-lasku (0,10 $/hälytys/kk) ja AWS-konsoli näytti jokaisessa
+ * varoituksen *"This action sends a message to an SNS topic with no
+ * endpoints"*, koska topicissa `tampere360-dev-alarms` ei ollut yhtään
+ * tilaajaa. Dashboard luodaan aina; hälytykset vain tässä sallituissa
+ * ympäristöissä.
+ *
+ * Ohitus CDK-kontekstilla: `-c alarmsEnabled=true` (dev/test) tai
+ * `-c alarmsEnabled=false` (esim. prodin väliaikainen hiljennys).
+ */
+export const ALARMS_ENABLED: Record<EnvName, boolean> = {
+  dev: false,
+  test: false,
+  prod: true,
+};
+
+/**
+ * Niiden adapterien nimet, joille valvonta luo hälytykset.
+ *
+ * Disabloitu lähde (esim. `events`, `rescue`) ei aja lainkaan — Scheduler on
+ * `DISABLED` eikä Lambdaa invokoida — joten sen DLQ- ja virhehälytys ei voi
+ * koskaan laueta. Ne olivat pelkkä kustannus ja konsolin varoitus, kunnes
+ * suodatus lisättiin 29.11.2026. Kun lähde aktivoidaan (`enabled: true`),
+ * hälytykset palaavat automaattisesti seuraavassa deployissa.
+ */
+export function monitoredAdapterNames(): string[] {
+  return SOURCE_DEFINITIONS.filter((source) => source.enabled).map(
+    (source) => `ingest-${source.id}`,
+  );
+}
+
+/**
  * Tilanteiden vanhentumisen siivousväli minuutteina (arkkitehtuuri §5).
  *
  * Lähteet eivät aina ilmoita tapahtuman päättymistä (FMI poistaa päättyneen

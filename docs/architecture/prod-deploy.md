@@ -212,10 +212,19 @@ on `CACHING_DISABLED`).
 - Dataa ei palauteta deploylla: DynamoDB PITR (35 pv) ja S3-arkisto ovat
   tarvittaessa käytettävissä.
 
-**Koko ympäristön poisto:** `npm run destroy` **ei** poista prod-resursseja
-kokonaan, koska S3, DynamoDB ja KMS ovat `RETAIN`. Ne pitää poistaa erikseen
-(DynamoDB-taulujen `deletionProtection` pois ensin). Tämä on tarkoituksellista:
-vahinkopoisto ei hävitä dataa.
+**Koko ympäristön poisto:** juuressa ei ole `destroy`-skriptiä — komento on
+infra-workspacen kautta:
+
+```bash
+npm run destroy -w @tampere360/infra -- -c env=prod -c wafEnabled=false --region eu-north-1
+```
+
+Se **ei** poista prod-resursseja kokonaan, koska S3, DynamoDB ja KMS ovat
+`RETAIN`. Ne pitää poistaa erikseen (DynamoDB-taulujen `deletionProtection` pois
+ensin). Tämä on tarkoituksellista: vahinkopoisto ei hävitä dataa.
+
+Devin purku ja palautus on kuvattu erikseen:
+[`dev-teardown.md`](./dev-teardown.md).
 
 ---
 
@@ -276,6 +285,17 @@ vahinkopoisto ei hävitä dataa.
    ```
    Lambdan loki kertoo (`Siivous valmis`), montako riviä tarkistettiin ja
    suljettiin. Ks. myös `.clinerules/implementation_plan.md` §22.
+10. **`cdk deploy <stack>` deployaa myös riippuvuusketjun — ja exporttien
+    poisto vaatii oikean järjestyksen.** Kun monitoringista poistettiin
+    disabloitujen lähteiden hälytykset (29.11.2026), `cdk deploy
+tampere360-prod-monitoring` lähti deployaamaan ensin data →
+    event-processing → ingestion. Ingestion yritti poistaa käyttämättömät
+    exportit **ennen** monitoringia, ja CloudFormation vastasi
+    `Cannot delete export … as it is in use by tampere360-prod-monitoring`
+    → automaattinen rollback (ei muutoksia). Oikea järjestys:
+    1. `cdk deploy tampere360-prod-monitoring --exclusively` (poistaa
+       _viittauksen_), 2) `cdk deploy tampere360-prod-ingestion --exclusively`
+       (poistaa _exportin_). Sama koskee kaikkia stackien välisiä viittauksia.
 
 ---
 
@@ -284,13 +304,22 @@ vahinkopoisto ei hävitä dataa.
 API on **julkinen GET-rajapinta ilman API-avainta**, joten CORS ei estä
 komentoriviltä tehtävää tykitystä. Suojat on mitoitettu sen mukaan:
 
-| Suoja                             | Arvo                                                                                        | Missä                                                                        |
-| --------------------------------- | ------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
-| API Gateway -throttlaus           | **10 req/s**, purske 20 → ylimenevä saa HTTP 429 (ei Lambda/DynamoDB-kutsua)                | `infra/lib/config.ts` → `API_THROTTLE`                                       |
-| Query-Lambdan varattu concurrency | **5**                                                                                       | `infra/lib/config.ts` → `QUERY_RESERVED_CONCURRENCY`                         |
-| `limit`-parametri                 | oletus **20**, yläraja 200 (jokainen item = DynamoDB-luku)                                  | `apps/api/src/params.ts`                                                     |
-| Hälytykset                        | API-pyyntöpiikki ≥ 1000 / 5 min, API 4xx (sis. 429) ≥ 100 / 5 min, Lambda-throttlaukset ≥ 1 | `tampere360-<env>-api-request-spike`, `-api-client-errors`, `-api-throttles` |
-| AWS Budget                        | Kuukausibudjetti 10 $/kk (suositus: lisää 3 $ actual ja 5 $ forecast)                       | AWS Budgets                                                                  |
+| Suoja                             | Arvo                                                                                                                | Missä                                                                        |
+| --------------------------------- | ------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
+| API Gateway -throttlaus           | **10 req/s**, purske 20 → ylimenevä saa HTTP 429 (ei Lambda/DynamoDB-kutsua)                                        | `infra/lib/config.ts` → `API_THROTTLE`                                       |
+| Query-Lambdan varattu concurrency | **5**                                                                                                               | `infra/lib/config.ts` → `QUERY_RESERVED_CONCURRENCY`                         |
+| `limit`-parametri                 | oletus **20**, yläraja 200 (jokainen item = DynamoDB-luku)                                                          | `apps/api/src/params.ts`                                                     |
+| Hälytykset                        | API-pyyntöpiikki ≥ 1000 / 5 min, API 4xx (sis. 429) ≥ 100 / 5 min, Lambda-throttlaukset ≥ 1                         | `tampere360-<env>-api-request-spike`, `-api-client-errors`, `-api-throttles` |
+| AWS Budget                        | Kuukausibudjetti **15 $/kk** (actual > 15 $, forecast > 20 $; tilaajina sähköposti ja SNS `tampere360-prod-alarms`) | AWS Budgets                                                                  |
+
+**Hälytyksiä on 26** (29.11.2026): 7 DLQ-hälytystä, 15 Lambda-virhehälytystä,
+1 jonon ikä ja 3 API-kustannussuojaa. Ne luodaan **vain prodissa**
+(`ALARMS_ENABLED`, `infra/lib/config.ts`) — dev/test saavat vain dashboardin,
+koska niiden topicissa ei ole tilaajaa ja hälytykset olisivat pelkkä kustannus
+(0,10 $/hälytys/kk). Disabloitujen lähteiden (`events`, `rescue`) hälytyksiä ei
+luoda lainkaan, koska niiden Scheduler on `DISABLED` eikä hälytys voi laueta.
+Ohitus tarvittaessa: `-c alarmsEnabled=true` (dev/test) tai
+`-c alarmsEnabled=false` (prodin väliaikainen hiljennys).
 
 Pahin skenaario rajalla (10 req/s jatkuvasti vuorokauden, `limit=100`):
 **~20–30 $/vrk**. Ilman rajausta DynamoDB-lukemat yksin voisivat maksaa
@@ -326,8 +355,18 @@ aws budgets create-notification --account-id 132339120388 \
   --subscribers SubscriptionType=SNS,Address=arn:aws:sns:eu-north-1:132339120388:tampere360-prod-alarms
 ```
 
-> Huom: ilman SNS-tilaajaa myös nämä ovat äänettömiä. Tarkista nykytila:
-> `aws budgets describe-notifications-for-budget --account-id 132339120388 --budget-name Kuukausibudjetti`.
+> **Tilaajat eivät näy notifikaatiolistauksessa.** `describe-notifications-for-budget`
+> palauttaa vain säännöt (tyyppi, kynnys, tila) — **ei** tilaajia. Tilaajat ovat
+> eri API:ssa:
+>
+> ```bash
+> aws budgets describe-subscribers-for-notification --account-id 132339120388 \
+>   --budget-name Kuukausibudjetti \
+>   --notification 'NotificationType=ACTUAL,ComparisonOperator=GREATER_THAN,Threshold=15,ThresholdType=ABSOLUTE_VALUE'
+> ```
+>
+> Nykytila (29.11.2026): molemmilla säännöillä on **EMAIL**-tilaaja (osoite ei
+> versioida tässä repossa) ja **SNS** (`tampere360-prod-alarms`).
 
 ### Jos haluat laskea kustannuskattoa edelleen
 
