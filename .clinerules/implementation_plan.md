@@ -3297,5 +3297,139 @@ salaisuuksia ei tarvinnut siirtää.
 - Node 26 jää odottamaan Lambdan GA:ta (arvio 2027).
 - `infra/cdk-outputs-dev.json` on gitignoroitu, kuten ennenkin.
 
+## 45. Hälytysselvitys ja dev-ympäristön purku (29.11.2026)
+
+**Lähtötilanne (käyttäjän kysymys):** *mitä hälytyksiä AWS:ään on konfiguroitu,
+ja voisiko tarpeettomia poistaa?* Lisäksi AWS-konsolissa näkyi monessa
+hälytyksessä varoitus *"This action sends a message to an SNS topic with no
+endpoints or the endpoints are in a different account."*
+
+### Mitä AWS:ssä oli (mitattu 29.11.2026, tili 132339120388, eu-north-1)
+
+| Ryhmä | dev | prod | Syntyy |
+| --- | ---: | ---: | --- |
+| API-kustannussuojat (`api-request-spike`, `api-client-errors`, `api-throttles`) | 3 | 3 | `MonitoringStack` |
+| DLQ-hälytykset (1 per jono) | 9 | 9 | `MonitoringStack` + `dlq`-lista |
+| Lambda-virheet (`errors-*`, 1 per funktio) | 17 | 17 | `MonitoringStack` + `lambdas`-lista |
+| Normalisointijonon ikä (`ingestion-age`) | 1 | 1 | `MonitoringStack` |
+| **yhteensä** | **30** | **30** | |
+
+Lisäksi tilissä oli **2 hälytystä, jotka eivät tule tästä reposta**
+(`water-temperature-*-request-spike`, erilliset `WaterTemperatureHttpApi`-API:t).
+Kaikki 62 hälytystä olivat tilassa `OK`.
+
+### Varoituksen juurisyy — topicit ilman tilaajia
+
+| Topic | Vahvistettuja tilaajia | Hälytyksiä |
+| --- | ---: | ---: |
+| `tampere360-prod-alarms` | **1** (email) | 0 varoitusta |
+| `tampere360-dev-alarms` | **0** | **30** |
+| `water-temperature-dev-alarms` / `-prod-alarms` | 0 | 2 |
+
+Eli **32 hälytystä** = täsmälleen ne, joissa konsoli näytti varoituksen.
+**Korjattu väite (29.11.2026):** alun perin kirjasin, että budjetilta puuttuvat
+tilaajat. Se oli **väärin**. `describe-notifications-for-budget` ei palauta
+`Subscribers`-kenttää lainkaan, ja tulkitsin kentän puuttumisen virheellisesti
+"ei tilaajia" -tilaksi. Oikea API on `describe-subscribers-for-notification`,
+ja sen mukaan `Kuukausibudjetti`-budjetilla on **EMAIL**
+(`antti.s.rauhala@gmail.com`) ja **SNS** (`tampere360-prod-alarms`) — eli
+budjetti-ilmoitukset toimivat. Budjetti on lisäksi päivitetty 10 $ → **15 $**
+ja säännöt 5 → 2 (actual > 15 $, forecast > 20 $).
+
+### Kustannus: hälytykset olivat koko CloudWatch-lasku
+
+| Kuukausi | `EUN1-CW:AlarmMonitorUsage` | muut CloudWatch-erät |
+| --- | ---: | ---: |
+| 10/2026 | **3,56 $** | 0,00 $ |
+| 11/2026 (1.–29.) | **4,79 $** | 0,00 $ |
+
+Hinta: **0,10 $/hälytys/kk**, ensimmäiset 10 ilmaiseksi → 62 hälytystä ≈ 52 ×
+0,10 $ = ~5,2 $/kk täydeltä kuukaudelta. Logit, dashboardit ja metriikat olivat
+0 $, joten hälytykset olivat ~kolmannes koko tilin laskusta (15,4 $/kk).
+
+### Päätös
+
+| Vaihtoehto | Arvio |
+| --- | --- |
+| Devin hälytykset pois koodista (flag) | ~2,9 $/kk säästö, mutta dev tarvitaan testaukseen |
+| SNS-action pois / sähköpostitilaus deviin | varoitus pois, ei säästöä |
+| **Devin purku kokonaan (valittu)** | **~2,6–3,0 $/kk säästö**, poistaa myös devin muun kulutuksen |
+
+Käyttäjä hyväksyi purun ja päätti erikseen, että **GitHub-workflowta ei
+muuteta**: `deploy-dev.yml` käynnistyy yhä `main`-haaran CI:n jälkeen, joten
+seuraava merge luo devin (ja sen 30 hälytystä) takaisin. Tämä on tietoinen
+päätös, ei unohdus — se on kirjattu myös `docs/architecture/dev-teardown.md`:hen.
+
+### Toteutus
+
+**1) Koodimuutokset — hälytysten rajaus**
+
+| Osa | Muutos |
+|---|---|
+| `infra/lib/config.ts` | `ALARMS_ENABLED` (`dev/test: false`, `prod: true`) ja `monitoredAdapterNames()` = vain `enabled`-lähteiden `ingest-<id>`-nimet |
+| `infra/lib/ingestion-stack.ts` | `adapterFunctions`/`schedulerDlqs`-alkioihin `enabled: source.enabled` |
+| `infra/bin/app.ts` | `alarmsEnabled = contextFlag('alarmsEnabled', ALARMS_ENABLED[envName])`; adapterit ja Scheduler-DLQ:t suodatetaan `monitoredAdapters`-joukolla ennen `MonitoringStack`ia |
+| `infra/lib/monitoring-stack.ts` | uusi prop `alarmsEnabled`; hälytykset vain `if (alarmsEnabled)` -lohkossa; **dashboard ja SNS-topic luodaan aina**; uusi output `AlarmsEnabled` |
+| `infra/test/monitoring.test.ts` (uusi) | 8 testiä: 0 hälytystä `false`-tilassa, 6 `true`-tilassa (1 DLQ + ikä + virheet + 3 API-suojaa), 5 ilman `api`-Lambdaa, nimet + SNS-actionit, `ALARMS_ENABLED`, `monitoredAdapterNames` |
+
+Synteesi kestää ~2,7 s, joten testi välimuistittaa templaatit ja antaa
+tapauksille 20 s aikarajan — ilman tätä täysi sarja (71 tiedostoa rinnakkain)
+ylitti vitestin 5 s oletusajan.
+
+**2) Dev-purku**
+
+1. `cd infra && npx cdk destroy --all -c env=dev --region eu-north-1 --force`
+   (taustalla, loki `/tmp/dev-destroy.log`; CloudFrontin poisto kesti ~7 min).
+2. 20 kpl `/aws/lambda/tampere360-dev-*`-logiryhmiä jäi `RETAIN`-tilaan
+   (sama juurisyy kuin §39/§43/§44) → poistettiin käsin.
+3. Dokumentaatio: uusi [`docs/architecture/dev-teardown.md`](../docs/architecture/dev-teardown.md),
+   `README.md`:n dev-osio ja hälytysmaininta, `prod-deploy.md`:n virheellinen
+   `npm run destroy` -viittaus + uusi sudenkuoppa (§7 kohta 10).
+4. GitHub-workflowta **ei** muutettu (käyttäjän päätös).
+
+**3) Prod-deploy (vain muuttuneet stackit)**
+
+| Komento | Tulos |
+|---|---|
+| `cdk deploy tampere360-prod-monitoring --exclusively` | ✅ 16 s — 4 hälytystä poistettu, `AlarmsEnabled=true` |
+| `cdk deploy tampere360-prod-ingestion --exclusively` | ✅ 11 s — 4 käyttämätöntä exporttia poistettu |
+| `cdk deploy tampere360-prod-monitoring` (ensimmäinen yritys) | ❌ `Cannot delete export … as it is in use by tampere360-prod-monitoring` → automaattinen rollback, ei muutoksia |
+
+**Sudenkuoppa:** `cdk deploy <stack>` deployaa myös riippuvuusketjun, joten
+ingestion yritti poistaa exportit *ennen* monitoringia. Oikea järjestys on
+viittaus pois ensin (`--exclusively` monitoring), exportti vasta sitten
+(`--exclusively` ingestion).
+
+### Verifiointi (29.11.2026)
+
+| Tarkistus | Tulos |
+|---|---|
+| Hälytykset | **62 → 26** (prod 30 → 26, dev 30 → 0); 0 varoitusta "SNS topic with no endpoints" ✅ |
+| Dev-stackit | 8 × `DELETE_COMPLETE`, ei aktiivisia ✅ |
+| Dev-resurssit | S3-bucketit, DynamoDB-taulut, CloudFront-jakelu ja 20 logiryhmää poistettu ✅ |
+| `/tampere360/dev/sources/nysse/api-key` | tallella (SecureString v4) ✅ |
+| Prod-terveys | frontend HTTP 200, `/v1/health/sources` 4 × `OK` (TAMPERE_TRAFFIC, FMI_CAP, NYSSE_ALERTS, POLICE_RSS) ✅ |
+| `cdk diff -c env=prod` | **0 stackia eroaa** ✅ |
+| Testit / lint / format | **752 testiä** ✅, ESLint ✅, Prettier ✅ |
+
+### Rajaukset
+
+- Dev-data (223 tilannetta, 549 lähdetapahtumaa, raaka-arkisto, EventBridge-
+  arkisto 30 pv) on menetetty pysyvästi; dev palautuu tyhjänä ja adapterit
+  täyttävät sen uudelleen. Palautettu dev **ei** saa hälytyksiä
+  (`ALARMS_ENABLED`), joten kustannus ei palaa.
+- Kaksi vierasta `water-temperature-*`-hälytystä ja niiden topicit **poistuivat
+  itsestään** työn aikana (eivät tämän repon eivätkä tämän työn toimesta), joten
+  konsoliin ei jää yhtään varoitusta. Tilissä on yhä tilaajaton
+  `traffic-cam-dev-wf-detection-alerts`-topic, johon ei liity hälytyksiä.
+- `Kuukausibudjetti` (15 $/kk) ilmoittaa sekä sähköpostiin että
+  SNS-topiciin `tampere360-prod-alarms` — tarkistettu uudelleen 29.11.2026
+  API:lla `describe-subscribers-for-notification` (ks. korjaus edellä).
+- Hälytysten määrää voisi pienentää edelleen yhdistämällä 15 funktiokohtaista
+  virhehälytystä `SEARCH`-hälytykseksi (~1,5 $/kk), mutta se heikentäisi vian
+  rajausta — ei tehty.
+
+
+
 
 

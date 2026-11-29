@@ -149,6 +149,14 @@ node scripts/smoke.mjs --outputs infra/cdk-outputs-dev.json --env dev
 CI tekee tämän automaattisesti: _Deploy dev_ kirjoittaa outputit tiedostoon ja
 ajaa savutestin niitä vasten (ks. [`.github/workflows/deploy-dev.yml`](./.github/workflows/deploy-dev.yml)).
 
+> **Dev on purettu 29.11.2026.** 8 stackia, 30 hälytystä ja dev-data on
+> poistettu kustannussyistä: hälytykset olivat käytännössä koko
+> CloudWatch-lasku (4,79 $/kk) eikä topiciin `tampere360-dev-alarms` ollut
+> yhtään tilaajaa. Purku, jäljelle jäävät resurssit ja palautus:
+> [`docs/architecture/dev-teardown.md`](./docs/architecture/dev-teardown.md).
+> Huom: _Deploy dev_ -workflow käynnistyy yhä `main`-haaran CI:n jälkeen, joten
+> seuraava merge luo devin automaattisesti uudelleen.
+
 ## Tuotanto (prod, eu-north-1)
 
 Prod ajetaan samassa AWS-tilissä omalla nimiavaruudella
@@ -178,7 +186,9 @@ API:n kustannussuojat: throttlaus **10 req/s** (purske 20), query-Lambdan
 varattu concurrency **5**, `limit`-oletus **20** ja hälytykset
 pyyntöpiikistä/429:stä/Lambda-throttlauksista — ks.
 [`docs/architecture/prod-deploy.md` §8](./docs/architecture/prod-deploy.md).
-Muista tilata hälytys-sähköposti SNS-topiciin `tampere360-prod-alarms`.
+Hälytyksiä on **26 ja ne luodaan vain prodissa** (`ALARMS_ENABLED`); dev/test
+saavat vain dashboardin, koska niiden topicissa ei ole tilaajaa. Muista tilata
+hälytys-sähköposti SNS-topiciin `tampere360-prod-alarms`.
 
 **Kustannuspiikki?** Hätäohje API:n tiukkaan rajoittamiseen (throttle 1 req/s,
 Lambda kiinni, putki ja frontend seis, palautus): [`docs/emergency.md`](./docs/emergency.md).
